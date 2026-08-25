@@ -36,8 +36,10 @@ VIDEO_MIME = "video/mp4"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 PROMPT_VERSION = "vi-dialogue-v1"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
-DEFAULT_VOICE_MODEL = "beyoru/Qwen3-TTS-12Hz-1.7B-Vi"
+DEFAULT_VOICE_MODEL = "g-group-ai-lab/gwen-tts-0.6B"
 VOICE_FILES = {"VanSon": "VanSon.mp3", "Linh": "Linh.mp3"}
+COOKIE_CACHE_PATH = WORKSPACE_ROOT / "_shared" / "douyin_cookies.txt"
+COOKIE_DRIVE_NAME = "douyin_cookies.txt"
 
 
 def _json_default(value: Any) -> Any:
@@ -197,6 +199,9 @@ def download_douyin(canonical_url: str, destination: str | Path, cookie_file: st
     except Exception as primary_error:
         import requests
 
+        primary_message = str(primary_error)
+        cookie_rejected = "fresh cookies" in primary_message.lower() or "cookie" in primary_message.lower()
+
         headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
             "Referer": "https://www.douyin.com/",
@@ -208,9 +213,12 @@ def download_douyin(canonical_url: str, destination: str | Path, cookie_file: st
             r'(?is)(?:playAddr|play_addr).{0,1200}?(https?:\\?(?:\\u002F|/){2}[^"\']+)', page.text
         )
         if not candidates:
+            cookie_hint = (
+                " Cookie Douyin đã hết hạn hoặc bị từ chối; hãy export và upload cookies.txt mới."
+                if cookie_rejected else " Hãy upload cookies.txt từ trình duyệt."
+            )
             raise RuntimeError(
-                "yt-dlp thất bại và fallback không tìm thấy playAddr. "
-                "Hãy upload cookies.txt từ trình duyệt."
+                "yt-dlp thất bại và fallback không tìm thấy playAddr." + cookie_hint
             ) from primary_error
         media_url = _unescape_json_url(candidates[0])
         with requests.get(media_url, headers=headers, stream=True, timeout=60) as media:
@@ -219,7 +227,11 @@ def download_douyin(canonical_url: str, destination: str | Path, cookie_file: st
                 for chunk in media.iter_content(1024 * 1024):
                     if chunk:
                         output.write(chunk)
-        return {"backend": "douyin-playAddr-fallback", "primary_error": type(primary_error).__name__}
+        return {
+            "backend": "douyin-playAddr-fallback",
+            "primary_error": type(primary_error).__name__,
+            "cookie_refresh_required": cookie_rejected,
+        }
 
 
 @dataclass(frozen=True)
@@ -237,6 +249,155 @@ class Rect:
         width = max(2, min(int(self.width), frame_width - x))
         height = max(2, min(int(self.height), frame_height - y))
         return Rect(x, y, width, height, self.start, self.end)
+
+
+def pipeline_config_from_dict(value: Mapping[str, Any]) -> "PipelineConfig":
+    """Restore a config saved in Gradio state/Drive, including nested rectangles."""
+    data = dict(value)
+    data["blur_regions"] = [Rect(**item) for item in data.get("blur_regions", [])]
+    subtitle = data.get("subtitle_region")
+    data["subtitle_region"] = Rect(**subtitle) if subtitle else None
+    return PipelineConfig(**data).normalized()
+
+
+def infer_subtitle_rect(
+    candidates: Sequence[tuple[int, Rect]], frame_width: int, frame_height: int,
+) -> tuple[Rect, float]:
+    """Aggregate text-like regions seen across frames into one stable subtitle box."""
+    fallback = Rect(
+        int(frame_width * 0.06), int(frame_height * 0.69),
+        int(frame_width * 0.88), int(frame_height * 0.24),
+    ).clamped(frame_width, frame_height)
+    if not candidates:
+        return fallback, 0.0
+
+    bin_size = max(8, int(frame_height * 0.055))
+    groups: dict[int, list[tuple[int, Rect]]] = {}
+    for frame_index, rect in candidates:
+        center = rect.y + rect.height / 2
+        groups.setdefault(int(center // bin_size), []).append((frame_index, rect))
+    best = max(
+        groups.values(),
+        key=lambda items: (
+            len({frame for frame, _ in items}),
+            sum(rect.width for _, rect in items),
+            sum(rect.y for _, rect in items) / len(items),
+        ),
+    )
+    center = sum(rect.y + rect.height / 2 for _, rect in best) / len(best)
+    nearby = [
+        (frame, rect) for frame, rect in candidates
+        if abs((rect.y + rect.height / 2) - center) <= frame_height * 0.13
+    ]
+    rects = [rect for _, rect in nearby]
+    left = min(rect.x for rect in rects)
+    top = min(rect.y for rect in rects)
+    right = max(rect.x + rect.width for rect in rects)
+    bottom = max(rect.y + rect.height for rect in rects)
+    pad_x, pad_y = int(frame_width * 0.035), int(frame_height * 0.018)
+    detected = Rect(
+        left - pad_x, top - pad_y, right - left + 2 * pad_x, bottom - top + 2 * pad_y,
+    ).clamped(frame_width, frame_height)
+    sampled_frames = max(frame for frame, _ in candidates) + 1
+    confidence = min(1.0, len({frame for frame, _ in nearby}) / max(1, sampled_frames))
+    if detected.width < frame_width * 0.22 or detected.height < frame_height * 0.025:
+        return fallback, confidence * 0.25
+    return detected, confidence
+
+
+def detect_subtitle_region(
+    video_path: str | Path, frame_width: int, frame_height: int, duration: float,
+    sample_count: int = 12,
+) -> tuple[Rect, float]:
+    """Fast OpenCV subtitle-region detection; it detects placement, not text content."""
+    import cv2
+
+    capture = cv2.VideoCapture(str(video_path))
+    candidates: list[tuple[int, Rect]] = []
+    try:
+        for frame_index in range(sample_count):
+            timestamp = duration * (frame_index + 1) / (sample_count + 1)
+            capture.set(cv2.CAP_PROP_POS_MSEC, timestamp * 1000)
+            ok, frame = capture.read()
+            if not ok:
+                continue
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            gradient = cv2.morphologyEx(
+                gray, cv2.MORPH_GRADIENT,
+                cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+            )
+            _, mask = cv2.threshold(gradient, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            mask = cv2.morphologyEx(
+                mask, cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, frame_width // 45), 5)),
+                iterations=2,
+            )
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for contour in contours:
+                x, y, width, height = cv2.boundingRect(contour)
+                if (
+                    y >= frame_height * 0.25
+                    and y + height <= frame_height * 0.97
+                    and frame_width * 0.12 <= width <= frame_width * 0.98
+                    and frame_height * 0.012 <= height <= frame_height * 0.16
+                    and width / max(1, height) >= 2.0
+                ):
+                    candidates.append((frame_index, Rect(x, y, width, height)))
+    finally:
+        capture.release()
+    return infer_subtitle_rect(candidates, frame_width, frame_height)
+
+
+def _cookie_expiry(cookie_path: str | Path, now: float | None = None) -> tuple[bool, int]:
+    """Validate Netscape cookies and report whether every Douyin cookie expired."""
+    now = time.time() if now is None else now
+    valid_rows, live_rows = 0, 0
+    for raw_line in Path(cookie_path).read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
+            continue
+        columns = line.split("\t")
+        if len(columns) < 7 or "douyin.com" not in columns[0].lower():
+            continue
+        valid_rows += 1
+        try:
+            expiry = int(columns[4])
+        except ValueError:
+            expiry = 0
+        if expiry == 0 or expiry > now:
+            live_rows += 1
+    if not valid_rows:
+        raise ValueError("cookies.txt không có cookie Douyin theo định dạng Netscape.")
+    return live_rows == 0, valid_rows
+
+
+def prepare_persistent_cookie(
+    drive: "DriveStore", uploaded_cookie: str | None,
+    cache_path: str | Path = COOKIE_CACHE_PATH,
+) -> tuple[str | None, str]:
+    """Save one uploaded cookie to Drive and reuse it until Douyin expires it."""
+    cache_path = Path(cache_path)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    config_folder = drive.ensure_folder(drive.folder_ids["root"], "Config")
+    if uploaded_cookie:
+        source = Path(uploaded_cookie)
+        expired, _ = _cookie_expiry(source)
+        if expired:
+            raise RuntimeError("Cookie Douyin đã hết hạn. Hãy export và upload cookies.txt mới.")
+        if source.resolve() != cache_path.resolve():
+            shutil.copy2(source, cache_path)
+        drive.upload_relative(config_folder, cache_path, COOKIE_DRIVE_NAME, "text/plain")
+        return str(cache_path), "đã lưu vĩnh viễn trên Google Drive"
+    if not cache_path.exists():
+        drive.download_relative(config_folder, COOKIE_DRIVE_NAME, cache_path)
+    if not cache_path.exists():
+        return None, "chưa có; chỉ cần upload khi Douyin yêu cầu"
+    expired, _ = _cookie_expiry(cache_path)
+    if expired:
+        return None, "đã hết hạn; hãy upload cookies.txt mới"
+    return str(cache_path), "đã tái sử dụng từ Google Drive"
 
 
 def boxes_from_annotation(annotation: Mapping[str, Any] | None, width: int, height: int) -> list[Rect]:
@@ -539,21 +700,10 @@ def prepare_audio_and_transcribe(
         else:
             vocal = raw
 
-        try:
-            result = transcribe_audio(
-                str(raw), str(vocal), config.range_start, config.range_end
-            )
-        except ValueError as error:
-            # Upstream intentionally asks for a second zh pass using its Belle model.
-            if "specify the transcription language as zh" not in str(error):
-                raise
-            import yaml
-
-            config_path = Path("config.yaml")
-            data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-            data["whisper"]["language"] = "zh"
-            config_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
-            result = transcribe_audio(str(raw), str(vocal), config.range_start, config.range_end)
+        result = transcribe_audio(
+            str(raw), str(vocal), config.range_start, config.range_end,
+            language_override="auto",
+        )
 
     transcript = {
         "language": result.get("language", "unknown"),
@@ -721,7 +871,7 @@ def normalize_reference(source: str | Path, destination: str | Path) -> Path:
 
 
 class QwenVietnameseTTSBackend:
-    """Apache-2.0 Vietnamese Qwen3-TTS zero-shot x-vector adapter."""
+    """MIT-licensed Vietnamese Gwen-TTS zero-shot x-vector adapter."""
 
     def __init__(self, repo_id: str = DEFAULT_VOICE_MODEL):
         self.repo_id = repo_id
@@ -753,8 +903,11 @@ class QwenVietnameseTTSBackend:
                 ref_audio=(ref_wav, ref_sr), ref_text=None, x_vector_only_mode=True,
             )
         wavs, sample_rate = self.model.generate_voice_clone(
-            text=text, language="Auto", voice_clone_prompt=self.conditioning[ref_hash],
-            do_sample=True, temperature=0.9, top_k=50, repetition_penalty=1.05,
+            text=text, language="Vietnamese", voice_clone_prompt=self.conditioning[ref_hash],
+            do_sample=True, temperature=0.3, top_k=20, top_p=0.9,
+            max_new_tokens=4096, repetition_penalty=2.0,
+            subtalker_do_sample=True, subtalker_temperature=0.1,
+            subtalker_top_k=20, subtalker_top_p=1.0,
         )
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -779,6 +932,7 @@ def edge_tts_fallback(text: str, voice_name: str, destination: str | Path) -> Pa
 def generate_tts_segments(
     gemini: Mapping[str, Any], config: PipelineConfig, project_root: str | Path,
     references: Mapping[str, Path], backend: QwenVietnameseTTSBackend | None = None,
+    manifest_name: str = "tts_manifest.json",
 ) -> tuple[list[dict[str, Any]], list[str]]:
     from pydub import AudioSegment
 
@@ -787,6 +941,7 @@ def generate_tts_segments(
     output_dir = project_root / "output/audio/tts"
     output_dir.mkdir(parents=True, exist_ok=True)
     results, fallbacks = [], []
+    cloning_available = True
     for segment in gemini.get("segments", []):
         speaker = segment["speaker"]
         voice = config.voice_mapping.get(speaker)
@@ -800,8 +955,11 @@ def generate_tts_segments(
         used_fallback = False
         if not destination.exists():
             try:
+                if not cloning_available:
+                    raise RuntimeError("Voice cloning đã lỗi trước đó trong cùng lượt chạy.")
                 backend.synthesize(segment["vi"], references[voice], destination)
             except Exception:
+                cloning_available = False
                 edge_tts_fallback(segment["vi"], voice, destination)
                 used_fallback = True
                 fallbacks.append(str(segment["id"]))
@@ -821,7 +979,7 @@ def generate_tts_segments(
                     run_command(["ffmpeg", "-y", "-i", str(destination), "-af", f"atempo={speed:.5f}", str(adjusted)])
             final_path = adjusted
         results.append({**segment, "voice": voice, "audio": str(final_path), "speed": speed, "fallback": used_fallback})
-    atomic_write_json(project_root / "output/metadata/tts_manifest.json", {"segments": results, "fallback_ids": fallbacks})
+    atomic_write_json(project_root / "output/metadata" / manifest_name, {"segments": results, "fallback_ids": fallbacks})
     return results, fallbacks
 
 
@@ -886,22 +1044,22 @@ def analyze_speaker_pitch(
     if len(valid) == 1:
         mapping[valid[0]["speaker"]] = "VanSon" if valid[0]["pitch_hz"] < 165 else "Linh"
     elif valid:
-        midpoint = (valid[0]["pitch_hz"] + valid[-1]["pitch_hz"]) / 2
-        uncertain_band = max(12.0, midpoint * 0.08)
+        spread = valid[-1]["pitch_hz"] - valid[0]["pitch_hz"]
+        midpoint = (valid[0]["pitch_hz"] + valid[-1]["pitch_hz"]) / 2 if spread >= 18 else 165.0
         for row in valid:
-            if len(valid) == 2 and abs(row["pitch_hz"] - midpoint) < uncertain_band:
-                mapping[row["speaker"]] = "Thủ công"
-            else:
-                mapping[row["speaker"]] = "VanSon" if row["pitch_hz"] <= midpoint else "Linh"
-    for row in rows:
-        mapping.setdefault(row["speaker"], "Thủ công")
+            mapping[row["speaker"]] = "VanSon" if row["pitch_hz"] <= midpoint else "Linh"
+    for index, row in enumerate(rows):
+        # Missing/unstable F0 still gets a deterministic voice so rendering never blocks.
+        mapping.setdefault(row["speaker"], "VanSon" if index % 2 == 0 else "Linh")
         row["suggested_voice"] = mapping[row["speaker"]]
+        row["acoustic_class"] = "cao độ thấp" if mapping[row["speaker"]] == "VanSon" else "cao độ cao"
     atomic_write_json(Path(project_root) / "output/metadata/speakers.json", {"speakers": rows, "mapping": mapping})
     return rows, mapping
 
 
 def mix_dubbed_audio(
-    tts_segments: Sequence[Mapping[str, Any]], config: PipelineConfig, project_root: str | Path
+    tts_segments: Sequence[Mapping[str, Any]], config: PipelineConfig, project_root: str | Path,
+    output_prefix: str = "",
 ) -> Path:
     """Replace only the selected range; preserve original audio outside it."""
     from pydub import AudioSegment
@@ -934,10 +1092,11 @@ def mix_dubbed_audio(
     if len(inside) < selected_ms:
         inside += AudioSegment.silent(duration=selected_ms - len(inside), frame_rate=inside.frame_rate)
     inside = inside[:selected_ms]
-    inside_path = audio_dir / "inside_mix.wav"
+    prefix = f"{output_prefix}_" if output_prefix else ""
+    inside_path = audio_dir / f"{prefix}inside_mix.wav"
     inside.export(inside_path, format="wav")
     full = original[:start_ms] + inside + original[end_ms:]
-    full_path = audio_dir / "full_mix.wav"
+    full_path = audio_dir / f"{prefix}full_mix.wav"
     full.export(full_path, format="wav")
     return full_path
 
@@ -1041,11 +1200,12 @@ def _ffmpeg_filter_path(path: str | Path) -> str:
 def render_video(
     config: PipelineConfig, project_root: str | Path, segments: Sequence[Mapping[str, Any]],
     destination: str | Path, *, clip_start: float = 0.0, clip_duration: float | None = None,
+    audio_path: str | Path | None = None,
 ) -> Path:
     project_root, destination = Path(project_root), Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     source = project_root / "input/source.mp4"
-    audio = project_root / "output/audio/full_mix.wav"
+    audio = Path(audio_path) if audio_path else project_root / "output/audio/full_mix.wav"
     ass = project_root / "output/subtitles" / ("preview.ass" if clip_duration else "final.ass")
     write_ass(segments, config, ass, offset=clip_start, clip_duration=clip_duration)
     blur_filter, label = build_blur_filter(
@@ -1126,6 +1286,7 @@ class ColabController:
             "video_id": video_id, "canonical_url": canonical, "root": str(root),
             "source": str(source), "frame": str(frame), "folders": folders,
             "probe": probe, "source_sha256": source_hash, "download_reused": reused,
+            "cookie_refresh_required": bool(metadata.get("cookie_refresh_required")) and not reused,
             "run_status": {"Download": "reused" if reused else "generated"},
         }
         config = PipelineConfig(
@@ -1301,43 +1462,95 @@ class ColabController:
             state.complete("gemini", hashes["gemini"], ["output/metadata/gemini.json"], reused=False, config=config)
             session["run_status"]["Gemini"] = "generated"
 
-        progress(0.08, desc="TTS tiếng Việt")
-        if state.valid("tts", hashes["tts"]):
-            manifest = read_json(root / "output/metadata/tts_manifest.json")
-            tts_segments, fallbacks = manifest["segments"], manifest.get("fallback_ids", [])
-            session["run_status"]["TTS"] = "reused"
-        else:
-            tts_segments, fallbacks = generate_tts_segments(gemini, config, root, references, self.tts_backend)
-            audio_files = [Path(item["audio"]) for item in tts_segments]
-            artifacts = [root / "output/metadata/tts_manifest.json", *audio_files]
-            state.complete("tts", hashes["tts"], _relative_paths(root, artifacts), reused=False, config=config)
-            session["run_status"]["TTS"] = "generated"
-
-        progress(0.58, desc="Trộn TTS + background, giữ audio ngoài vùng")
-        if state.valid("mix", hashes["mix"]):
-            full_mix = root / "output/audio/full_mix.wav"
-            session["run_status"]["Mix"] = "reused"
-        else:
-            full_mix = mix_dubbed_audio(tts_segments, config, root)
-            state.complete(
-                "mix", hashes["mix"], ["output/audio/inside_mix.wav", "output/audio/full_mix.wav"],
-                reused=False, config=config,
-            )
-            session["run_status"]["Mix"] = "generated"
-
         if preview:
             preview_duration = min(config.preview_seconds, config.range_end - config.range_start)
             clip_start = config.range_start
+            clip_end = clip_start + preview_duration
+            preview_gemini = {
+                **gemini,
+                "segments": [
+                    item for item in gemini["segments"]
+                    if float(item["end"]) > clip_start and float(item["start"]) < clip_end
+                ],
+            }
+            preview_tts_hash = stable_hash({
+                "tts": hashes["tts"], "start": clip_start, "duration": preview_duration,
+                "segments": [item["id"] for item in preview_gemini["segments"]],
+            })
+            preview_manifest = root / "output/metadata/tts_preview_manifest.json"
+            progress(0.08, desc="TTS chỉ cho preview 15 giây")
+            if state.valid("preview_tts", preview_tts_hash):
+                manifest = read_json(preview_manifest)
+                tts_segments, fallbacks = manifest["segments"], manifest.get("fallback_ids", [])
+                session["run_status"]["TTS"] = "preview reused"
+            else:
+                tts_segments, fallbacks = generate_tts_segments(
+                    preview_gemini, config, root, references, self.tts_backend,
+                    manifest_name=preview_manifest.name,
+                )
+                artifacts = [preview_manifest, *(Path(item["audio"]) for item in tts_segments)]
+                state.complete(
+                    "preview_tts", preview_tts_hash, _relative_paths(root, artifacts),
+                    reused=False, config=config,
+                )
+                session["run_status"]["TTS"] = "preview generated"
+
+            preview_mix_hash = stable_hash({"mix": hashes["mix"], "preview_tts": preview_tts_hash})
+            preview_mix = root / "output/audio/preview_full_mix.wav"
+            progress(0.55, desc="Trộn audio preview")
+            if state.valid("preview_mix", preview_mix_hash):
+                session["run_status"]["Mix"] = "preview reused"
+            else:
+                preview_mix_config = dataclasses.replace(config, range_end=clip_end)
+                preview_mix = mix_dubbed_audio(
+                    tts_segments, preview_mix_config, root, output_prefix="preview",
+                )
+                state.complete(
+                    "preview_mix", preview_mix_hash,
+                    ["output/audio/preview_inside_mix.wav", "output/audio/preview_full_mix.wav"],
+                    reused=False, config=config,
+                )
+                session["run_status"]["Mix"] = "preview generated"
+
             output = root / "output/preview.mp4"
             stage, stage_hash = "preview", stable_hash({"render": hashes["render"], "start": clip_start, "duration": preview_duration})
             progress(0.76, desc="Render preview")
             if state.valid(stage, stage_hash):
                 session["run_status"]["Render"] = "reused"
             else:
-                render_video(config, root, gemini["segments"], output, clip_start=clip_start, clip_duration=preview_duration)
+                render_video(
+                    config, root, gemini["segments"], output,
+                    clip_start=clip_start, clip_duration=preview_duration,
+                    audio_path=preview_mix,
+                )
                 state.complete(stage, stage_hash, ["output/preview.mp4", "output/subtitles/preview.ass"], reused=False, config=config)
                 session["run_status"]["Render"] = "generated"
         else:
+            progress(0.08, desc="TTS toàn bộ video (reuse các câu preview)")
+            if state.valid("tts", hashes["tts"]):
+                manifest = read_json(root / "output/metadata/tts_manifest.json")
+                tts_segments, fallbacks = manifest["segments"], manifest.get("fallback_ids", [])
+                session["run_status"]["TTS"] = "reused"
+            else:
+                tts_segments, fallbacks = generate_tts_segments(
+                    gemini, config, root, references, self.tts_backend,
+                )
+                audio_files = [Path(item["audio"]) for item in tts_segments]
+                artifacts = [root / "output/metadata/tts_manifest.json", *audio_files]
+                state.complete("tts", hashes["tts"], _relative_paths(root, artifacts), reused=False, config=config)
+                session["run_status"]["TTS"] = "generated"
+
+            progress(0.58, desc="Trộn TTS + background, giữ audio ngoài vùng")
+            if state.valid("mix", hashes["mix"]):
+                session["run_status"]["Mix"] = "reused"
+            else:
+                mix_dubbed_audio(tts_segments, config, root)
+                state.complete(
+                    "mix", hashes["mix"], ["output/audio/inside_mix.wav", "output/audio/full_mix.wav"],
+                    reused=False, config=config,
+                )
+                session["run_status"]["Mix"] = "generated"
+
             output = root / "output/final.mp4"
             stage, stage_hash = "render", hashes["render"]
             progress(0.76, desc="Render final")
@@ -1365,201 +1578,141 @@ def _read_colab_secret(name: str) -> str:
         return os.environ.get(name, "")
 
 
+def auto_subtitle_region_for_session(
+    drive: DriveStore, session: Mapping[str, Any],
+) -> tuple[Rect, float, bool]:
+    """Reuse subtitle-region detection by source hash, otherwise detect and checkpoint it."""
+    root = Path(session["root"])
+    metadata_path = root / "output/metadata/subtitle_region_auto.json"
+    if not metadata_path.exists():
+        drive.download_relative(
+            session["folders"]["output"], "metadata/subtitle_region_auto.json", metadata_path,
+        )
+    cached = read_json(metadata_path, {})
+    if cached.get("source_sha256") == session["source_sha256"] and cached.get("rect"):
+        return (
+            Rect(**cached["rect"]).clamped(
+                session["probe"]["width"], session["probe"]["height"],
+            ),
+            float(cached.get("confidence", 0)),
+            True,
+        )
+    probe = session["probe"]
+    rect, confidence = detect_subtitle_region(
+        session["source"], probe["width"], probe["height"], probe["duration"],
+    )
+    atomic_write_json(metadata_path, {
+        "source_sha256": session["source_sha256"],
+        "rect": dataclasses.asdict(rect),
+        "confidence": confidence,
+    })
+    drive.upload_relative(
+        session["folders"]["output"], metadata_path,
+        "metadata/subtitle_region_auto.json", "application/json",
+    )
+    return rect, confidence, False
+
+
 def build_app(drive: DriveStore | None = None, repo_root: str | Path | None = None):
-    """Build the Gradio UI. Authentication happens only when explicitly launched in Colab."""
+    """Build the fast two-step Colab UI: preview 15 seconds, then render all."""
     import gradio as gr
-    from gradio_image_annotation import image_annotator
 
     drive = drive or DriveStore.authenticate()
     controller = ColabController(drive, repo_root)
-    voice_slots = 12
 
     with gr.Blocks(title="Douyin VideoLingo Colab", theme=gr.themes.Soft()) as app:
         session = gr.State({})
-        gr.Markdown("# Douyin → VideoLingo tiếng Việt\nGPU Colab · cache/checkpoint trên Google Drive")
-        with gr.Row():
-            douyin_url = gr.Textbox(label="Douyin URL", placeholder="URL thường hoặc v.douyin.com/...", scale=5)
-            force = gr.Checkbox(label="Force re-download", value=False, scale=1)
-        cookie_file = gr.File(label="cookies.txt (tùy chọn khi Douyin chặn)", type="filepath", file_types=[".txt"])
-        load_button = gr.Button("Tải / dùng cache", variant="primary")
-        with gr.Row():
-            resume_project = gr.Dropdown(
-                choices=controller.list_projects(), allow_custom_value=True,
-                label="Resume project theo Douyin ID",
-            )
-            resume_button = gr.Button("Resume từ Drive")
-        source_video = gr.Video(label="Video nguồn")
-        video_info = gr.Markdown()
-
-        with gr.Row():
-            entire = gr.Checkbox(label="Toàn bộ video", value=True)
-            start = gr.Slider(0, 1, value=0, step=0.1, label="Bắt đầu (giây)")
-            end = gr.Slider(0, 1, value=1, step=0.1, label="Kết thúc (giây)")
-        with gr.Row():
-            blur_editor = image_annotator(
-                label="Vẽ nhiều vùng blur (tọa độ pixel gốc)", image_type="filepath",
-                disable_edit_boxes=True, single_box=False, height=520,
-            )
-            subtitle_editor = image_annotator(
-                label="Vẽ đúng một vùng subtitle", image_type="filepath",
-                disable_edit_boxes=True, single_box=True, height=520,
-            )
-        sync_boxes = gr.Button("Đồng bộ vùng blur → thời gian")
-        blur_times = gr.Dataframe(
-            headers=["Vùng", "Bắt đầu", "Kết thúc"], datatype=["str", "number", "number"],
-            interactive=True, label="Thời gian riêng của từng vùng blur",
+        gr.Markdown(
+            "# Douyin → lồng tiếng Việt\n"
+            "Dán URL, chờ preview 15 giây, rồi bấm Render All. Hệ thống tự nhận vùng phụ đề cũ, "
+            "blur, dịch, gán giọng và lưu checkpoint trên Google Drive."
         )
-        with gr.Row():
-            blur_strength = gr.Slider(2, 50, value=25, step=1, label="Độ mạnh blur", visible=False)
-            use_demucs = gr.Checkbox(value=True, label="GPU source separation (Demucs)", visible=False)
-            gemini_model = gr.Textbox(value=DEFAULT_GEMINI_MODEL, label="Gemini model")
+        douyin_url = gr.Textbox(
+            label="Douyin URL", placeholder="https://www.douyin.com/video/... hoặc v.douyin.com/...",
+        )
+        cookie_file = gr.File(
+            label="cookies.txt — chỉ upload lần đầu hoặc khi được báo hết hạn",
+            type="filepath", file_types=[".txt"],
+        )
+        cookie_status = gr.Markdown("Cookie sẽ được lưu trong Google Drive/Config và tự dùng lại.")
+        preview_button = gr.Button("1. Tạo Preview 15 giây", variant="primary")
 
-        gr.Markdown("### Giọng tham chiếu\nMặc định lấy `VanSon.mp3` và `Linh.mp3` từ Drive/Voice; upload để ghi đè.")
         with gr.Row():
-            vanson_upload = gr.Audio(label="VanSon (tùy chọn ghi đè)", type="filepath", sources=["upload"])
-            linh_upload = gr.Audio(label="Linh (tùy chọn ghi đè)", type="filepath", sources=["upload"])
-        analyze_button = gr.Button("WhisperX → Diarization → Gemini → Gán giọng", variant="primary")
+            source_video = gr.Video(label="Video nguồn")
+            preview_video = gr.Video(label="Preview 15 giây")
         speaker_table = gr.Dataframe(
-            headers=["Speaker", "F0 trung vị (Hz)", "Gợi ý", "Sample"], interactive=False,
-            label="Phân tích speaker (không định danh người thật)",
+            headers=["Speaker", "F0 trung vị (Hz)", "Giọng tự chọn"], interactive=False,
+            label="Gán giọng theo cao độ âm học (không nhận dạng giới tính hay danh tính)",
         )
-        voice_dropdowns = []
-        with gr.Column():
-            for index in range(voice_slots):
-                dropdown = gr.Dropdown(
-                    choices=["VanSon", "Linh"], label=f"Speaker {index + 1}", visible=False,
-                    allow_custom_value=False,
-                )
-                voice_dropdowns.append(dropdown)
-        with gr.Row():
-            sample_speaker = gr.Dropdown(label="Nghe sample speaker", choices=[])
-            sample_audio = gr.Audio(label="Sample", interactive=False)
-
-        with gr.Row():
-            preview_button = gr.Button("Generate Preview (15 giây)", variant="secondary")
-            final_button = gr.Button("Final Render", variant="primary")
-        preview_video = gr.Video(label="Preview")
+        final_button = gr.Button("2. Render All", variant="primary", interactive=False)
         final_video = gr.Video(label="Play Final Video")
         status = gr.Markdown()
-        logs = gr.Textbox(label="Progress / logs", lines=12, interactive=False)
+        logs = gr.Textbox(label="Trạng thái cache/checkpoint", lines=7, interactive=False)
         actions = gr.HTML()
         another = gr.Button("Process Another Video")
 
-        def load_cb(url, force_value, cookie, progress=gr.Progress()):
-            current, video, frame = controller.load_video(url, force_value, cookie, progress)
+        def preview_cb(url, uploaded_cookie, progress=gr.Progress()):
+            if not str(url or "").strip():
+                raise gr.Error("Hãy dán URL Douyin.")
+            progress(0.01, desc="Chuẩn bị cookie")
+            try:
+                cookie_path, cookie_note = prepare_persistent_cookie(drive, uploaded_cookie)
+                current, video, _ = controller.load_video(url, False, cookie_path, progress)
+                if current.get("cookie_refresh_required"):
+                    cookie_note = "Douyin đã từ chối cookie; fallback vẫn tải được. Hãy upload cookie mới ở lần sau"
+                progress(0.08, desc="Tự phát hiện vùng phụ đề cũ")
+                rect, confidence, region_reused = auto_subtitle_region_for_session(drive, current)
+            except Exception as error:
+                message = str(error)
+                if "cookie" in message.lower():
+                    message += " Cookie đã lưu trên Drive sẽ được thay thế khi bạn upload file mới."
+                raise gr.Error(message) from error
+
             probe = current["probe"]
-            sub_box = {
-                "xmin": 0, "ymin": int(probe["height"] * .72), "xmax": probe["width"],
-                "ymax": int(probe["height"] * .97), "color": (0, 200, 255),
-            }
-            info = (
-                f"**Douyin ID:** `{current['video_id']}` · **{probe['width']}×{probe['height']}** · "
-                f"**{probe['duration']:.1f}s** · Download: "
-                f"{'reused' if current['download_reused'] else 'generated'}"
-            )
-            return (
-                current, video, gr.update(maximum=probe["duration"], value=0),
-                gr.update(maximum=probe["duration"], value=probe["duration"]),
-                {"image": frame, "boxes": []}, {"image": frame, "boxes": [sub_box]},
-                info, [], "Video đã sẵn sàng. Vẽ vùng và chạy phân tích.",
-            )
-
-        load_button.click(
-            load_cb, [douyin_url, force, cookie_file],
-            [session, source_video, start, end, blur_editor, subtitle_editor, video_info, blur_times, logs],
-        )
-
-        def resume_cb(video_id, progress=gr.Progress()):
-            current, video, frame = controller.resume_video(video_id, progress)
-            probe = current["probe"]
-            sub_box = {
-                "xmin": 0, "ymin": int(probe["height"] * .72), "xmax": probe["width"],
-                "ymax": int(probe["height"] * .97), "color": (0, 200, 255),
-            }
-            info = f"**Douyin ID:** `{video_id}` · **{probe['width']}×{probe['height']}** · **{probe['duration']:.1f}s** · resumed"
-            return (
-                current, video, gr.update(maximum=probe["duration"], value=0),
-                gr.update(maximum=probe["duration"], value=probe["duration"]),
-                {"image": frame, "boxes": []}, {"image": frame, "boxes": [sub_box]},
-                info, [], "Đã đọc pipeline_state.json; stage hợp lệ sẽ được reuse.",
-            )
-        resume_button.click(
-            resume_cb, [resume_project],
-            [session, source_video, start, end, blur_editor, subtitle_editor, video_info, blur_times, logs],
-        )
-
-        def sync_cb(current, annotation, start_value, end_value, entire_value):
-            if not current:
-                return []
-            probe = current["probe"]
-            boxes = boxes_from_annotation(annotation, probe["width"], probe["height"])
-            s = 0.0 if entire_value else start_value
-            e = probe["duration"] if entire_value else end_value
-            return [[f"Blur {index + 1}", s, e] for index in range(len(boxes))]
-
-        sync_boxes.click(sync_cb, [session, blur_editor, start, end, entire], blur_times)
-
-        analyze_outputs = [session, speaker_table, sample_speaker, *voice_dropdowns, logs, status]
-
-        def analyze_cb(
-            current, entire_value, start_value, end_value, blur_ann, times, sub_ann,
-            strength, model, demucs_value, vanson, linh, progress=gr.Progress(),
-        ):
-            if not current:
-                raise gr.Error("Hãy tải video trước.")
+            annotation = {"boxes": [{
+                "xmin": rect.x, "ymin": rect.y,
+                "xmax": rect.x + rect.width, "ymax": rect.y + rect.height,
+            }]}
             config = controller.build_config(
-                current, entire_value, start_value, end_value, blur_ann, times, sub_ann,
-                strength, model, demucs_value,
+                current, True, 0, probe["duration"], annotation,
+                [["Auto", 0, probe["duration"]]], annotation,
+                25, DEFAULT_GEMINI_MODEL, True,
             )
             current, rows, mapping = controller.analyze(
-                current, config, vanson, linh, _read_colab_secret("GEMINI_API_KEY"),
+                current, config, None, None, _read_colab_secret("GEMINI_API_KEY"),
                 _read_colab_secret("HF_TOKEN"), progress,
             )
-            table = [[row["speaker"], None if math.isnan(row["pitch_hz"]) else round(row["pitch_hz"], 1), row["suggested_voice"], row["sample"]] for row in rows]
-            updates = []
-            for index in range(voice_slots):
-                if index < len(rows):
-                    speaker = rows[index]["speaker"]
-                    suggestion = mapping[speaker]
-                    updates.append(gr.update(label=f"{speaker} →", value=suggestion if suggestion != "Thủ công" else None, visible=True))
-                else:
-                    updates.append(gr.update(visible=False, value=None))
-            if len(rows) > voice_slots:
-                raise gr.Error(f"Có {len(rows)} speaker, UI hiện hỗ trợ tối đa {voice_slots}.")
-            log = "\n".join(f"{key}: {value}" for key, value in current["run_status"].items())
-            return current, table, gr.update(choices=current["speakers"], value=current["speakers"][0] if current["speakers"] else None), *updates, log, "✓ Phân tích xong. Hãy nghe sample và kiểm tra mapping."
+            config.voice_mapping = mapping
+            config.voice_hashes = dict(current["voice_hashes"])
+            current["auto_config"] = config.as_dict()
+            current, output, fallback_note = controller.render(current, config, preview=True, progress=progress)
+            table = [[
+                row["speaker"],
+                None if math.isnan(row["pitch_hz"]) else round(row["pitch_hz"], 1),
+                f"{mapping[row['speaker']]} ({row['acoustic_class']})",
+            ] for row in rows]
+            run_log = "\n".join(f"{key}: {value}" for key, value in current["run_status"].items())
+            region_note = "cache" if region_reused else f"tự phát hiện, tin cậy {confidence:.0%}"
+            note = (
+                f"✓ Preview hoàn tất · Douyin `{current['video_id']}` · "
+                f"vùng phụ đề: {region_note}. Nếu ổn, bấm **Render All**.{fallback_note}"
+            )
+            return (
+                current, video, str(output), table, note, run_log,
+                gr.update(interactive=True), f"Cookie: {cookie_note}", "",
+            )
 
-        analyze_button.click(
-            analyze_cb,
-            [session, entire, start, end, blur_editor, blur_times, subtitle_editor, blur_strength, gemini_model, use_demucs, vanson_upload, linh_upload],
-            analyze_outputs,
+        preview_button.click(
+            preview_cb, [douyin_url, cookie_file],
+            [session, source_video, preview_video, speaker_table, status, logs, final_button, cookie_status, actions],
         )
 
-        def sample_cb(speaker, current):
-            for row in current.get("speaker_rows", []):
-                if row["speaker"] == speaker:
-                    return row["sample"]
-            return None
-        sample_speaker.change(sample_cb, [sample_speaker, session], sample_audio)
-
-        render_inputs = [
-            session, entire, start, end, blur_editor, blur_times, subtitle_editor,
-            blur_strength, gemini_model, use_demucs, *voice_dropdowns,
-        ]
-
-        def render_cb(*values, preview_mode: bool, progress=gr.Progress()):
-            current = values[0]
-            if not current or not current.get("speakers"):
-                raise gr.Error("Hãy chạy phân tích và gán giọng trước.")
-            assignments = values[10:]
-            config = controller.build_config(
-                current, values[1], values[2], values[3], values[4], values[5], values[6],
-                values[7], values[8], values[9], assignments,
-            )
-            current, output, fallback_note = controller.render(current, config, preview=preview_mode, progress=progress)
+        def final_cb(current, progress=gr.Progress()):
+            if not current or not current.get("auto_config"):
+                raise gr.Error("Hãy tạo preview trước.")
+            config = pipeline_config_from_dict(current["auto_config"])
+            current, output, fallback_note = controller.render(current, config, preview=False, progress=progress)
             run_log = "\n".join(f"{key}: {value}" for key, value in current["run_status"].items())
-            if preview_mode:
-                return current, str(output), None, "✓ Preview hoàn tất. Có thể đổi vùng/giọng rồi render lại." + fallback_note, run_log, ""
             folder_url = DriveStore.folder_url(current["folders"]["output"])
             note = (
                 "✓ Processing completed\n\n"
@@ -1575,19 +1728,17 @@ def build_app(drive: DriveStore | None = None, repo_root: str | Path | None = No
                 gr.Info("✓ Processing completed")
             except Exception:
                 pass
-            return current, None, str(output), note, run_log, action_html
+            return current, str(output), note, run_log, action_html
 
-        preview_button.click(
-            lambda *args, progress=gr.Progress(): render_cb(*args, preview_mode=True, progress=progress),
-            render_inputs, [session, preview_video, final_video, status, logs, actions],
-        )
         final_button.click(
-            lambda *args, progress=gr.Progress(): render_cb(*args, preview_mode=False, progress=progress),
-            render_inputs, [session, preview_video, final_video, status, logs, actions],
+            final_cb, [session], [session, final_video, status, logs, actions],
         )
 
         def reset_cb():
-            return {}, None, None, "", "", ""
-        another.click(reset_cb, outputs=[session, source_video, final_video, video_info, status, logs])
+            return {}, "", None, None, None, [], "", "", gr.update(interactive=False), ""
+        another.click(
+            reset_cb,
+            outputs=[session, douyin_url, source_video, preview_video, final_video, speaker_table, status, logs, final_button, actions],
+        )
 
     return app

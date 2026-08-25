@@ -29,6 +29,10 @@ def load_check_hf_mirror(run):
 
 
 class HuggingFaceMirrorTests(unittest.TestCase):
+    def test_auto_detected_chinese_does_not_force_a_second_asr_pass(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertNotIn("Please specify the transcription language as zh and try again!", source)
+
     def test_missing_ping_uses_official_huggingface_endpoint(self):
         def missing_ping(*_args, **_kwargs):
             raise FileNotFoundError(2, "No such file or directory", "ping")

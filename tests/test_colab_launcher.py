@@ -11,7 +11,9 @@ class LauncherTests(unittest.TestCase):
     def test_main_allows_only_pipeline_workspace_outputs(self):
         app = MagicMock()
         queued = app.queue.return_value
-        with patch.object(launcher, "build_app", return_value=app):
+        with patch.object(launcher, "ensure_nltk_data"), patch.object(
+            launcher, "build_app", return_value=app
+        ):
             with patch.dict(
                 os.environ,
                 {

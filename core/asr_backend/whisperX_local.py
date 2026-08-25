@@ -80,9 +80,9 @@ def check_hf_mirror():
     return fastest_url
 
 @except_handler("WhisperX processing error:")
-def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
+def transcribe_audio(raw_audio_file, vocal_audio_file, start, end, language_override=None):
     os.environ['HF_ENDPOINT'] = check_hf_mirror()
-    WHISPER_LANGUAGE = load_key("whisper.language")
+    WHISPER_LANGUAGE = language_override or load_key("whisper.language")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     rprint(f"🚀 Starting WhisperX using device: {device} ...")
     
@@ -161,10 +161,10 @@ def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
     del model
     torch.cuda.empty_cache()
 
-    # Save language
-    update_key("whisper.language", result['language'])
-    if result['language'] == 'zh' and WHISPER_LANGUAGE != 'zh':
-        raise ValueError("Please specify the transcription language as zh and try again!")
+    # Keep automatic detection per video. Do not mutate the global config or
+    # rerun a second Chinese-specific ASR model after large-v3 already produced
+    # a valid Chinese transcript.
+    rprint(f"[green]✓ Transcription language:[/green] {result['language']}")
 
     # -------------------------
     # 2. align by vocal audio

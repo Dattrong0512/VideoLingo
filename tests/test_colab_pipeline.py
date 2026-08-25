@@ -4,13 +4,18 @@ import unittest
 from pathlib import Path
 
 from colab_app.pipeline import (
+    DEFAULT_VOICE_MODEL,
     PipelineConfig,
     Rect,
+    _cookie_expiry,
     ass_timestamp,
     boxes_from_annotation,
     build_blur_filter,
     dependency_hashes,
     extract_douyin_video_id,
+    infer_subtitle_rect,
+    pipeline_config_from_dict,
+    prepare_persistent_cookie,
     stable_hash,
     write_ass,
 )
@@ -45,24 +50,18 @@ class DouyinTests(unittest.TestCase):
 
 
 class CacheTests(unittest.TestCase):
-    def test_hidden_processing_defaults(self):
+    def test_fast_vietnamese_voice_model_is_default(self):
+        self.assertEqual(DEFAULT_VOICE_MODEL, "g-group-ai-lab/gwen-tts-0.6B")
+
+    def test_simple_ui_hides_advanced_processing_controls(self):
         default_config = config()
         self.assertEqual(default_config.blur_strength, 25)
         source = (Path(__file__).resolve().parents[1] / "colab_app/pipeline.py").read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        assignments = {
-            node.targets[0].id: node.value
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id in {"blur_strength", "use_demucs"}
-            and isinstance(node.value, ast.Call)
-        }
-        for name in ("blur_strength", "use_demucs"):
-            keywords = {item.arg: item.value for item in assignments[name].keywords}
-            self.assertIsInstance(keywords["visible"], ast.Constant)
-            self.assertFalse(keywords["visible"].value)
+        ast.parse(source)
+        self.assertIn('preview_button = gr.Button("1. Tạo Preview 15 giây"', source)
+        self.assertIn('final_button = gr.Button("2. Render All"', source)
+        self.assertNotIn("blur_strength = gr.Slider", source)
+        self.assertNotIn("use_demucs = gr.Checkbox", source)
 
     def test_stable_hash_ignores_dict_order(self):
         self.assertEqual(stable_hash({"a": 1, "b": 2}), stable_hash({"b": 2, "a": 1}))
@@ -92,6 +91,29 @@ class CacheTests(unittest.TestCase):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_pipeline_config_round_trip_restores_rectangles(self):
+        original = config(blur_regions=[Rect(10, 20, 300, 100, 0, 60)])
+        restored = pipeline_config_from_dict(original.as_dict())
+        self.assertEqual(restored.blur_regions, original.blur_regions)
+        self.assertEqual(restored.subtitle_region, original.subtitle_region)
+
+    def test_auto_subtitle_region_prefers_repeated_lower_text_band(self):
+        candidates = []
+        for frame in range(10):
+            candidates.append((frame, Rect(180, 1430 + frame % 3, 720, 70)))
+            candidates.append((frame, Rect(850, 300 + frame * 20, 140, 40)))
+        rect, confidence = infer_subtitle_rect(candidates, 1080, 1920)
+        self.assertGreaterEqual(confidence, 0.9)
+        self.assertLess(rect.y, 1430)
+        self.assertGreater(rect.width, 720)
+        self.assertLess(rect.height, 400)
+
+    def test_auto_subtitle_region_has_safe_fallback(self):
+        rect, confidence = infer_subtitle_rect([], 1080, 1920)
+        self.assertEqual(confidence, 0)
+        self.assertGreater(rect.y, 1200)
+        self.assertGreater(rect.width, 900)
+
     def test_annotation_coordinates_are_clamped_to_original(self):
         annotation = {"boxes": [{"xmin": 1000, "ymin": 1800, "xmax": 1200, "ymax": 2100}]}
         self.assertEqual(boxes_from_annotation(annotation, 1080, 1920), [Rect(1000, 1800, 80, 120)])
@@ -114,6 +136,58 @@ class GeometryTests(unittest.TestCase):
 
     def test_ass_timestamp_rollover(self):
         self.assertEqual(ass_timestamp(3661.25), "1:01:01.25")
+
+
+class CookieTests(unittest.TestCase):
+    class FakeDrive:
+        folder_ids = {"root": "root-folder"}
+
+        def __init__(self):
+            self.uploads = []
+
+        def ensure_folder(self, parent, name):
+            self.created = (parent, name)
+            return "config-folder"
+
+        def upload_relative(self, parent, local, relative, mime):
+            self.uploads.append((parent, Path(local).name, relative, mime))
+
+        def download_relative(self, parent, relative, destination):
+            return False
+
+    def test_netscape_douyin_cookie_expiry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cookies.txt"
+            path.write_text(
+                "# Netscape HTTP Cookie File\n"
+                "#HttpOnly_.douyin.com\tTRUE\t/\tTRUE\t4102444800\tsessionid\tsecret\n",
+                encoding="utf-8",
+            )
+            expired, rows = _cookie_expiry(path, now=2_000_000_000)
+        self.assertFalse(expired)
+        self.assertEqual(rows, 1)
+
+    def test_uploaded_cookie_is_persisted_in_drive_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "upload.txt"
+            cache = Path(directory) / "cache" / "douyin_cookies.txt"
+            source.write_text(
+                ".douyin.com\tTRUE\t/\tTRUE\t4102444800\tsessionid\tsecret\n",
+                encoding="utf-8",
+            )
+            drive = self.FakeDrive()
+            path, note = prepare_persistent_cookie(drive, str(source), cache)
+        self.assertEqual(path, str(cache))
+        self.assertIn("Google Drive", note)
+        self.assertEqual(drive.created, ("root-folder", "Config"))
+        self.assertEqual(drive.uploads[0][2], "douyin_cookies.txt")
+
+    def test_rejects_non_douyin_cookie_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cookies.txt"
+            path.write_text("example.com\tTRUE\t/\tTRUE\t0\ta\tb\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Douyin"):
+                _cookie_expiry(path)
 
 
 if __name__ == "__main__":

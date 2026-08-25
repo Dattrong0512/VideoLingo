@@ -3,11 +3,11 @@ import unittest
 from pathlib import Path
 
 
-HAS_UI = bool(importlib.util.find_spec("gradio") and importlib.util.find_spec("gradio_image_annotation"))
+HAS_UI = bool(importlib.util.find_spec("gradio"))
 
 
 class FakeDrive:
-    folder_ids = {"output": "fake-output"}
+    folder_ids = {"root": "fake-root", "output": "fake-output", "voice": "fake-voice"}
 
     def list_folders(self, _parent_id):
         return []

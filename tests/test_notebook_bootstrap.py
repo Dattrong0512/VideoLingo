@@ -45,24 +45,10 @@ class NotebookBootstrapTests(unittest.TestCase):
         self.assertNotIn('"-c", launcher', launcher)
         self.assertIn('"MPLBACKEND": "Agg"', launcher)
 
-    def test_gradio_annotation_pin_is_compatible_with_gradio_5(self):
-        tree = ast.parse(load_bootstrap_source())
-        install_calls = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "run"
-            and isinstance(node.args[0], ast.List)
-        ]
-        arguments = [
-            item.value
-            for call in install_calls
-            for item in call.args[0].elts
-            if isinstance(item, ast.Constant) and isinstance(item.value, str)
-        ]
-        self.assertIn("gradio==5.50.0", arguments)
-        self.assertIn("gradio_image_annotation==0.4.1", arguments)
+    def test_simple_ui_does_not_install_unused_annotation_component(self):
+        bootstrap = load_bootstrap_source()
+        self.assertIn('"gradio==5.50.0"', bootstrap)
+        self.assertNotIn("gradio_image_annotation", bootstrap)
 
     def test_uv_environment_is_seeded_before_python_m_pip(self):
         tree = ast.parse(load_bootstrap_source())
@@ -80,8 +66,26 @@ class NotebookBootstrapTests(unittest.TestCase):
         arguments = [item.value for item in uv_venv_call.args[0].elts if isinstance(item, ast.Constant)]
         self.assertIn("--seed", arguments)
 
-    def test_colab_installs_ping_for_upstream_mirror_probe(self):
-        self.assertIn("iputils-ping", load_bootstrap_source())
+    def test_colab_does_not_need_ping_after_mirror_fallback_fix(self):
+        self.assertNotIn("iputils-ping", load_bootstrap_source())
+
+    def test_reuses_repo_and_installed_dependencies_in_same_runtime(self):
+        bootstrap = load_bootstrap_source()
+        self.assertIn('"pull", "--ff-only"', bootstrap)
+        self.assertIn("dependency_marker", bootstrap)
+        self.assertNotIn("shutil.rmtree(REPO)", bootstrap)
+
+    def test_colab_preloads_nltk_data_without_relaxing_proxy_security(self):
+        bootstrap = load_bootstrap_source()
+        self.assertIn("ensure_nltk_data", bootstrap)
+        self.assertNotIn("NLTK_ALLOW_PROXIED_URLOPEN", bootstrap)
+        launcher_module = (
+            NOTEBOOK.parent / "colab_app/launcher.py"
+        ).read_text(encoding="utf-8")
+        for package in ("punkt_tab", "averaged_perceptron_tagger", "cmudict"):
+            self.assertIn(package, launcher_module)
+        launcher = load_code_cell_source("# @title 3. Chạy Gradio")
+        self.assertIn('"NLTK_DATA": "/content/nltk_data"', launcher)
 
     def test_removes_quotes_accidentally_pasted_into_colab_fields(self):
         clean = load_clean_colab_param()
