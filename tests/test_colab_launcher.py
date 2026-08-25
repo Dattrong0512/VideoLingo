@@ -22,7 +22,7 @@ class LauncherTests(unittest.TestCase):
                 },
             ):
                 launcher.main()
-        app.queue.assert_called_once_with(default_concurrency_limit=1)
+        app.queue.assert_called_once_with(default_concurrency_limit=1, status_update_rate=1)
         queued.launch.assert_called_once_with(
             share=True,
             show_error=True,

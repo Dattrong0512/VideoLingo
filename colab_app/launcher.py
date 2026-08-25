@@ -77,7 +77,7 @@ def main() -> None:
     ensure_nltk_data()
     repo_root = os.environ.get("VIDEOLINGO_REPO_ROOT", "/content/VideoLingo")
     app = build_app(repo_root=repo_root)
-    app.queue(default_concurrency_limit=1).launch(
+    app.queue(default_concurrency_limit=1, status_update_rate=1).launch(
         share=env_flag("GRADIO_SHARE", default=True),
         show_error=True,
         allowed_paths=["/content/workspace"],

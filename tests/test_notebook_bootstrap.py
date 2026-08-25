@@ -53,6 +53,7 @@ class NotebookBootstrapTests(unittest.TestCase):
         self.assertIn('"-m", "colab_app.launcher"', launcher)
         self.assertNotIn('"-c", launcher', launcher)
         self.assertIn('"MPLBACKEND": "Agg"', launcher)
+        self.assertIn('"GRADIO_HEARTBEAT_INTERVAL": "5"', launcher)
 
     def test_simple_ui_does_not_install_unused_annotation_component(self):
         bootstrap = load_bootstrap_source()
