@@ -55,10 +55,10 @@ class NotebookBootstrapTests(unittest.TestCase):
         self.assertIn('"MPLBACKEND": "Agg"', launcher)
         self.assertIn('"GRADIO_HEARTBEAT_INTERVAL": "5"', launcher)
 
-    def test_simple_ui_does_not_install_unused_annotation_component(self):
+    def test_manual_single_canvas_installs_compatible_annotation_component(self):
         bootstrap = load_bootstrap_source()
         self.assertIn('"gradio==5.50.0"', bootstrap)
-        self.assertNotIn("gradio_image_annotation", bootstrap)
+        self.assertIn('"gradio_image_annotation==0.4.1"', bootstrap)
 
     def test_uv_environment_is_seeded_before_python_m_pip(self):
         tree = ast.parse(load_bootstrap_source())

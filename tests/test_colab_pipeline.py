@@ -14,9 +14,11 @@ from colab_app.pipeline import (
     dependency_hashes,
     extract_douyin_video_id,
     infer_subtitle_rect,
+    labeled_regions_from_annotation,
     pipeline_config_from_dict,
     prepare_persistent_cookie,
     stable_hash,
+    voice_mapping_from_table,
     write_ass,
 )
 
@@ -53,15 +55,34 @@ class CacheTests(unittest.TestCase):
     def test_fast_vietnamese_voice_model_is_default(self):
         self.assertEqual(DEFAULT_VOICE_MODEL, "g-group-ai-lab/gwen-tts-0.6B")
 
-    def test_simple_ui_hides_advanced_processing_controls(self):
+    def test_ui_offers_auto_manual_single_canvas_workflow(self):
         default_config = config()
         self.assertEqual(default_config.blur_strength, 25)
         source = (Path(__file__).resolve().parents[1] / "colab_app/pipeline.py").read_text(encoding="utf-8")
         ast.parse(source)
-        self.assertIn('preview_button = gr.Button("1. Tạo Preview 15 giây"', source)
-        self.assertIn('final_button = gr.Button("2. Render All"', source)
+        self.assertIn('choices=["Tự động", "Thủ công"]', source)
+        self.assertEqual(source.count("image_annotator("), 1)
+        self.assertIn('label_list=["Blur", "Subtitle"]', source)
         self.assertNotIn("blur_strength = gr.Slider", source)
         self.assertNotIn("use_demucs = gr.Checkbox", source)
+
+    def test_voice_clone_uses_icl_reference_transcript(self):
+        source = (Path(__file__).resolve().parents[1] / "colab_app/pipeline.py").read_text(encoding="utf-8")
+        self.assertIn("x_vector_only_mode=False", source)
+        self.assertIn("reference_texts", source)
+
+    def test_new_icl_backend_invalidates_old_tts_cache(self):
+        self.assertEqual(config().tts_backend, "gwen-tts-0.6b-icl-v2")
+
+    def test_user_can_override_each_speaker_voice(self):
+        table = [
+            ["ignored editable name", 215.0, "Linh"],
+            ["also ignored", 118.0, "VanSon"],
+        ]
+        self.assertEqual(
+            voice_mapping_from_table(table, ["SPEAKER_00", "SPEAKER_01"]),
+            {"SPEAKER_00": "Linh", "SPEAKER_01": "VanSon"},
+        )
 
     def test_stable_hash_ignores_dict_order(self):
         self.assertEqual(stable_hash({"a": 1, "b": 2}), stable_hash({"b": 2, "a": 1}))
@@ -91,6 +112,20 @@ class CacheTests(unittest.TestCase):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_one_labeled_canvas_supports_many_blurs_and_one_subtitle(self):
+        annotation = {"boxes": [
+            {"xmin": 10, "ymin": 20, "xmax": 210, "ymax": 90, "label": "Blur"},
+            {"xmin": 300, "ymin": 30, "xmax": 500, "ymax": 100, "label": "Blur"},
+            {"xmin": 50, "ymin": 700, "xmax": 1030, "ymax": 930, "label": "Subtitle"},
+        ]}
+        blurs, subtitle = labeled_regions_from_annotation(annotation, 1080, 1920)
+        self.assertEqual(len(blurs), 2)
+        self.assertEqual(subtitle, Rect(50, 700, 980, 230))
+
+    def test_manual_canvas_requires_exactly_one_subtitle(self):
+        with self.assertRaisesRegex(ValueError, "đúng một vùng Subtitle"):
+            labeled_regions_from_annotation({"boxes": []}, 1080, 1920)
+
     def test_pipeline_config_round_trip_restores_rectangles(self):
         original = config(blur_regions=[Rect(10, 20, 300, 100, 0, 60)])
         restored = pipeline_config_from_dict(original.as_dict())
@@ -133,6 +168,8 @@ class GeometryTests(unittest.TestCase):
         self.assertIn(r"\pos(540,1792)", text)
         self.assertIn(r"\clip(60,1450,1020,1810)", text)
         self.assertIn("0:00:01.00,0:00:03.00", text)
+        self.assertNotIn("&H78000000", text)
+        self.assertIn(",1,3,1,2,0,0,0,1", text)
 
     def test_ass_timestamp_rollover(self):
         self.assertEqual(ass_timestamp(3661.25), "1:01:01.25")

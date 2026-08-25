@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 
-HAS_UI = bool(importlib.util.find_spec("gradio"))
+HAS_UI = bool(importlib.util.find_spec("gradio") and importlib.util.find_spec("gradio_image_annotation"))
 
 
 class FakeDrive:
