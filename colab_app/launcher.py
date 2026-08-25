@@ -24,6 +24,7 @@ def main() -> None:
     app.queue(default_concurrency_limit=1).launch(
         share=env_flag("GRADIO_SHARE", default=True),
         show_error=True,
+        allowed_paths=["/content/workspace"],
     )
 
 
