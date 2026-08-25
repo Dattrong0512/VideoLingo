@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import os
 
+# Colab's Jupyter kernel exports an inline backend that is unavailable inside
+# the isolated Python 3.11 venv. Gradio Dataframe imports matplotlib via pandas.
+os.environ["MPLBACKEND"] = "Agg"
+
 from colab_app.pipeline import build_app
 
 

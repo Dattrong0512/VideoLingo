@@ -43,6 +43,7 @@ class NotebookBootstrapTests(unittest.TestCase):
         self.assertIn("for line in process.stdout", launcher)
         self.assertIn('"-m", "colab_app.launcher"', launcher)
         self.assertNotIn('"-c", launcher', launcher)
+        self.assertIn('"MPLBACKEND": "Agg"', launcher)
 
     def test_gradio_annotation_pin_is_compatible_with_gradio_5(self):
         tree = ast.parse(load_bootstrap_source())
