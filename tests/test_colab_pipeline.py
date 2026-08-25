@@ -1,3 +1,4 @@
+import ast
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +45,25 @@ class DouyinTests(unittest.TestCase):
 
 
 class CacheTests(unittest.TestCase):
+    def test_hidden_processing_defaults(self):
+        default_config = config()
+        self.assertEqual(default_config.blur_strength, 25)
+        source = (Path(__file__).resolve().parents[1] / "colab_app/pipeline.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        assignments = {
+            node.targets[0].id: node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in {"blur_strength", "use_demucs"}
+            and isinstance(node.value, ast.Call)
+        }
+        for name in ("blur_strength", "use_demucs"):
+            keywords = {item.arg: item.value for item in assignments[name].keywords}
+            self.assertIsInstance(keywords["visible"], ast.Constant)
+            self.assertFalse(keywords["visible"].value)
+
     def test_stable_hash_ignores_dict_order(self):
         self.assertEqual(stable_hash({"a": 1, "b": 2}), stable_hash({"b": 2, "a": 1}))
 

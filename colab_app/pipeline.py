@@ -264,7 +264,7 @@ class PipelineConfig:
     range_end: float = 0.0
     blur_regions: list[Rect] = field(default_factory=list)
     subtitle_region: Rect | None = None
-    blur_strength: int = 18
+    blur_strength: int = 25
     gemini_model: str = DEFAULT_GEMINI_MODEL
     whisper_model: str = "large-v3"
     diarization_model: str = "pyannote/speaker-diarization-community-1"
@@ -1410,8 +1410,8 @@ def build_app(drive: DriveStore | None = None, repo_root: str | Path | None = No
             interactive=True, label="Thời gian riêng của từng vùng blur",
         )
         with gr.Row():
-            blur_strength = gr.Slider(2, 50, value=18, step=1, label="Độ mạnh blur")
-            use_demucs = gr.Checkbox(value=True, label="GPU source separation (Demucs)")
+            blur_strength = gr.Slider(2, 50, value=25, step=1, label="Độ mạnh blur", visible=False)
+            use_demucs = gr.Checkbox(value=True, label="GPU source separation (Demucs)", visible=False)
             gemini_model = gr.Textbox(value=DEFAULT_GEMINI_MODEL, label="Gemini model")
 
         gr.Markdown("### Giọng tham chiếu\nMặc định lấy `VanSon.mp3` và `Linh.mp3` từ Drive/Voice; upload để ghi đè.")

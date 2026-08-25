@@ -80,6 +80,9 @@ class NotebookBootstrapTests(unittest.TestCase):
         arguments = [item.value for item in uv_venv_call.args[0].elts if isinstance(item, ast.Constant)]
         self.assertIn("--seed", arguments)
 
+    def test_colab_installs_ping_for_upstream_mirror_probe(self):
+        self.assertIn("iputils-ping", load_bootstrap_source())
+
     def test_removes_quotes_accidentally_pasted_into_colab_fields(self):
         clean = load_clean_colab_param()
         self.assertEqual(
