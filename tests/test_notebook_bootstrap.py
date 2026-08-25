@@ -55,6 +55,15 @@ class NotebookBootstrapTests(unittest.TestCase):
         self.assertIn('"MPLBACKEND": "Agg"', launcher)
         self.assertIn('"GRADIO_HEARTBEAT_INTERVAL": "5"', launcher)
 
+    def test_gradio_launcher_is_self_contained_after_colab_reconnect(self):
+        launcher = load_code_cell_source("# @title 3. Chạy Gradio")
+        self.assertIn("import os, pathlib, subprocess", launcher)
+        self.assertIn("from google.colab import auth, userdata", launcher)
+        self.assertIn('REPO = pathlib.Path("/content/VideoLingo")', launcher)
+        self.assertIn('PY = "/content/videolingo-venv/bin/python"', launcher)
+        self.assertIn("auth.authenticate_user()", launcher)
+        self.assertIn("Hãy chạy Cell 1 trước", launcher)
+
     def test_manual_single_canvas_installs_compatible_annotation_component(self):
         bootstrap = load_bootstrap_source()
         self.assertIn('"gradio==5.50.0"', bootstrap)
