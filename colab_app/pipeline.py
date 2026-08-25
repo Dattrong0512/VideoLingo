@@ -1277,10 +1277,18 @@ def build_blur_filter(
         start = (region.start if region.start is not None else default_start) - clip_offset
         end = (region.end if region.end is not None else default_end) - clip_offset
         start, end = max(0.0, start), max(0.0, end)
+        # Most Douyin sources are 4:2:0, so the chroma planes are half-sized.
+        # FFmpeg rejects a chroma radius larger than half of that smaller plane.
+        smallest_side = min(region.width, region.height)
+        luma_radius = min(max(1, int(strength)), max(1, (smallest_side - 1) // 2))
+        chroma_radius = min(
+            max(1, int(strength) // 2), max(1, (smallest_side - 1) // 4),
+        )
         filters.append(f"[{current}]split=2[base{index}][cropin{index}]")
         filters.append(
             f"[cropin{index}]crop={region.width}:{region.height}:{region.x}:{region.y},"
-            f"boxblur=luma_radius={strength}:luma_power=2[blur{index}]"
+            f"boxblur=luma_radius={luma_radius}:luma_power=2:"
+            f"chroma_radius={chroma_radius}:chroma_power=2[blur{index}]"
         )
         output = f"vblur{index}"
         filters.append(
@@ -1328,8 +1336,16 @@ def render_video(
     ]
     try:
         run_command([*common, "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", str(destination)])
-    except subprocess.CalledProcessError:
-        run_command([*common, "-c:v", "libx264", "-preset", "medium", "-crf", "20", str(destination)])
+    except subprocess.CalledProcessError as nvenc_error:
+        try:
+            run_command([*common, "-c:v", "libx264", "-preset", "medium", "-crf", "20", str(destination)])
+        except subprocess.CalledProcessError as software_error:
+            nvenc_detail = (nvenc_error.stderr or nvenc_error.stdout or "").strip()[-3000:]
+            software_detail = (software_error.stderr or software_error.stdout or "").strip()[-6000:]
+            raise RuntimeError(
+                "FFmpeg không dựng được video bằng NVENC hoặc libx264.\n"
+                f"NVENC:\n{nvenc_detail}\n\nlibx264:\n{software_detail}"
+            ) from software_error
     if not destination.exists() or destination.stat().st_size == 0:
         raise RuntimeError("FFmpeg không tạo được video đầu ra.")
     return destination

@@ -160,6 +160,11 @@ class GeometryTests(unittest.TestCase):
         self.assertIn("between(t,3.000,8.000)", expression)
         self.assertEqual(label, "vblur0")
 
+    def test_short_blur_region_clamps_chroma_radius_for_ffmpeg(self):
+        expression, _ = build_blur_filter([Rect(122, 891, 510, 75)], 25)
+        self.assertIn("luma_radius=25", expression)
+        self.assertIn("chroma_radius=12", expression)
+
     def test_ass_is_positioned_and_clipped(self):
         segments = [{"start": 11.0, "end": 13.0, "speaker": "SPEAKER_00", "vi": "Xin chào các bạn."}]
         with tempfile.TemporaryDirectory() as directory:
