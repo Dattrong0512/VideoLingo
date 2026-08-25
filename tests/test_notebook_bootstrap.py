@@ -36,6 +36,15 @@ def load_clean_colab_param():
 
 
 class NotebookBootstrapTests(unittest.TestCase):
+    def test_missing_gpu_has_actionable_runtime_error(self):
+        bootstrap = load_bootstrap_source()
+        self.assertIn('if shutil.which("nvidia-smi") is None:', bootstrap)
+        self.assertIn("Runtime → Change runtime type → T4 GPU", bootstrap)
+        self.assertLess(
+            bootstrap.index('if shutil.which("nvidia-smi") is None:'),
+            bootstrap.index('subprocess.run(["nvidia-smi"]'),
+        )
+
     def test_gradio_launcher_streams_inner_process_traceback(self):
         launcher = load_code_cell_source("# @title 3. Chạy Gradio")
         self.assertIn("subprocess.Popen", launcher)
