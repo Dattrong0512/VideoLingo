@@ -1,22 +1,27 @@
 import ast
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from colab_app.pipeline import (
     DEFAULT_VOICE_MODEL,
     PipelineConfig,
     Rect,
+    _wrap_subtitle,
     _cookie_expiry,
     ass_timestamp,
     boxes_from_annotation,
     build_blur_filter,
     dependency_hashes,
     extract_douyin_video_id,
+    generate_tts_segments,
     infer_subtitle_rect,
     labeled_regions_from_annotation,
     pipeline_config_from_dict,
     prepare_persistent_cookie,
+    regions_for_render,
     stable_hash,
     voice_mapping_from_table,
     write_ass,
@@ -66,13 +71,27 @@ class CacheTests(unittest.TestCase):
         self.assertNotIn("blur_strength = gr.Slider", source)
         self.assertNotIn("use_demucs = gr.Checkbox", source)
 
+    def test_auto_mode_does_not_discard_extra_blur_boxes(self):
+        annotation = {"boxes": [
+            {"xmin": 10, "ymin": 20, "xmax": 110, "ymax": 80, "label": "Blur"},
+            {"xmin": 200, "ymin": 30, "xmax": 320, "ymax": 95, "label": "Blur"},
+            {"xmin": 40, "ymin": 700, "xmax": 1040, "ymax": 900, "label": "Subtitle"},
+        ]}
+        blurs, subtitle = regions_for_render(
+            annotation, 1080, 1920, "Tự động", Rect(30, 650, 1020, 170),
+        )
+        self.assertEqual(len(blurs), 3)
+        self.assertIn(Rect(10, 20, 100, 60), blurs)
+        self.assertIn(Rect(200, 30, 120, 65), blurs)
+        self.assertEqual(subtitle, Rect(40, 700, 1000, 200))
+
     def test_voice_clone_uses_icl_reference_transcript(self):
         source = (Path(__file__).resolve().parents[1] / "colab_app/pipeline.py").read_text(encoding="utf-8")
         self.assertIn("x_vector_only_mode=False", source)
         self.assertIn("reference_texts", source)
 
     def test_new_icl_backend_invalidates_old_tts_cache(self):
-        self.assertEqual(config().tts_backend, "gwen-tts-0.6b-icl-v2")
+        self.assertEqual(config().tts_backend, "gwen-tts-0.6b-icl-v3-voiced-ref")
 
     def test_user_can_override_each_speaker_voice(self):
         table = [
@@ -83,6 +102,41 @@ class CacheTests(unittest.TestCase):
             voice_mapping_from_table(table, ["SPEAKER_00", "SPEAKER_01"]),
             {"SPEAKER_00": "Linh", "SPEAKER_01": "VanSon"},
         )
+
+    @unittest.skipUnless(importlib.util.find_spec("pydub"), "pydub is required")
+    def test_one_clone_failure_does_not_force_later_segments_to_edge(self):
+        class Backend:
+            def __init__(self):
+                self.calls = 0
+
+            def synthesize(self, text, reference, reference_text, destination):
+                from pydub import AudioSegment
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("first segment failed")
+                AudioSegment.silent(duration=200).export(destination, format="wav")
+
+        def fallback(text, voice, destination):
+            from pydub import AudioSegment
+            AudioSegment.silent(duration=200).export(destination, format="wav")
+            return Path(destination)
+
+        backend = Backend()
+        segments = {"segments": [
+            {"id": 0, "start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "vi": "Một"},
+            {"id": 1, "start": 1.0, "end": 2.0, "speaker": "SPEAKER_00", "vi": "Hai"},
+        ]}
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "colab_app.pipeline.edge_tts_fallback", side_effect=fallback,
+        ):
+            results, fallbacks = generate_tts_segments(
+                segments, config(voice_mapping={"SPEAKER_00": "VanSon"}), directory,
+                {"VanSon": Path(directory) / "reference.wav"}, backend,
+                reference_texts={"VanSon": "Giọng tham chiếu"},
+            )
+        self.assertEqual(backend.calls, 2)
+        self.assertEqual(fallbacks, ["0"])
+        self.assertFalse(results[1]["fallback"])
 
     def test_stable_hash_ignores_dict_order(self):
         self.assertEqual(stable_hash({"a": 1, "b": 2}), stable_hash({"b": 2, "a": 1}))
@@ -174,7 +228,13 @@ class GeometryTests(unittest.TestCase):
         self.assertIn(r"\clip(60,1450,1020,1810)", text)
         self.assertIn("0:00:01.00,0:00:03.00", text)
         self.assertNotIn("&H78000000", text)
-        self.assertIn(",1,3,1,2,0,0,0,1", text)
+        self.assertIn(",1,3,0,2,0,0,0,1", text)
+        self.assertIn("Style: Vietnamese,Noto Sans", text)
+
+    def test_subtitle_wrapping_never_discards_dialogue(self):
+        source = "một hai ba bốn năm sáu bảy tám chín mười"
+        wrapped = _wrap_subtitle(source, 7)
+        self.assertIn("mười", wrapped)
 
     def test_ass_timestamp_rollover(self):
         self.assertEqual(ass_timestamp(3661.25), "1:01:01.25")

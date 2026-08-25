@@ -35,9 +35,10 @@ DRIVE_IDS = {
 WORKSPACE_ROOT = Path("/content/workspace")
 VIDEO_MIME = "video/mp4"
 FOLDER_MIME = "application/vnd.google-apps.folder"
-PROMPT_VERSION = "vi-dialogue-v2-spoken-normalized"
+PROMPT_VERSION = "vi-dialogue-v3-duration-tight"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
 DEFAULT_VOICE_MODEL = "g-group-ai-lab/gwen-tts-0.6B"
+VOICE_REFERENCE_VERSION = "voiced-12s-v2"
 VOICE_FILES = {"VanSon": "VanSon.mp3", "Linh": "Linh.mp3"}
 COOKIE_CACHE_PATH = WORKSPACE_ROOT / "_shared" / "douyin_cookies.txt"
 COOKIE_DRIVE_NAME = "douyin_cookies.txt"
@@ -439,6 +440,21 @@ def labeled_regions_from_annotation(
     return blur_regions, subtitle_regions[0]
 
 
+def regions_for_render(
+    annotation: Mapping[str, Any] | None, width: int, height: int, mode: str,
+    auto_blur: Rect | None = None,
+) -> tuple[list[Rect], Rect]:
+    """Honor every labeled blur and retain Auto's detected old-subtitle region."""
+    blurs, subtitle = labeled_regions_from_annotation(annotation, width, height)
+    if mode == "Thủ công" and not blurs:
+        raise ValueError("Chế độ Thủ công cần ít nhất một vùng Blur.")
+    if mode == "Tự động":
+        detected = (auto_blur or subtitle).clamped(width, height)
+        if detected not in blurs:
+            blurs.insert(0, detected)
+    return blurs, subtitle
+
+
 @dataclass
 class PipelineConfig:
     video_id: str
@@ -458,8 +474,8 @@ class PipelineConfig:
     voice_mapping: dict[str, str] = field(default_factory=dict)
     voice_hashes: dict[str, str] = field(default_factory=dict)
     use_demucs: bool = True
-    tts_backend: str = "gwen-tts-0.6b-icl-v2"
-    max_tts_speed: float = 1.25
+    tts_backend: str = "gwen-tts-0.6b-icl-v3-voiced-ref"
+    max_tts_speed: float = 1.15
     tts_volume: float = 1.0
     background_volume: float = 0.85
     preview_seconds: float = 15.0
@@ -822,7 +838,8 @@ def translate_with_gemini(
     system = (
         "Bạn là biên tập viên thoại lồng tiếng Trung→Việt. Với từng segment: sửa lỗi ASR, "
         "dịch thành tiếng Việt hội thoại tự nhiên, giữ nguyên ý/names/thuật ngữ, không bịa lời. "
-        "Rút gọn vừa đủ để đọc trong duration nhưng không làm mất ý. Giữ nguyên id, speaker, "
+        "Rút gọn mạnh để đọc tự nhiên trong duration và không vượt max_vi_chars, nhưng không làm mất ý chính. "
+        "Ưu tiên câu nói ngắn, trực tiếp, tối đa hai dòng phụ đề. Giữ nguyên id, speaker, "
         "start, end và source. Viết số, ký hiệu và từ viết tắt theo cách có thể đọc thành lời tự nhiên. "
         "Chỉ trả JSON đúng schema."
     )
@@ -834,6 +851,9 @@ def translate_with_gemini(
             "start": round(float(item.get("start", 0)), 3),
             "end": round(float(item.get("end", 0)), 3),
             "duration": round(float(item.get("end", 0)) - float(item.get("start", 0)), 3),
+            "max_vi_chars": max(
+                10, round((float(item.get("end", 0)) - float(item.get("start", 0))) * 14),
+            ),
             "source": str(item.get("text", "")).strip(),
         } for offset, item in enumerate(batch)]
         batch_hash = stable_hash({"model": config.gemini_model, "prompt": PROMPT_VERSION, "items": normalized})
@@ -886,13 +906,14 @@ def translate_with_gemini(
 
 
 def normalize_reference(source: str | Path, destination: str | Path) -> Path:
+    """Create a short, voiced, mono reference clip matching Gwen-TTS guidance."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     run_command([
         "ffmpeg", "-y", "-i", str(source), "-vn", "-ac", "1", "-ar", "24000",
         "-af", "silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,"
         "areverse,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,"
-        "areverse,loudnorm=I=-20:TP=-2:LRA=7", str(destination),
+        "areverse,atrim=duration=12,loudnorm=I=-20:TP=-2:LRA=7", str(destination),
     ])
     return destination
 
@@ -974,7 +995,6 @@ def generate_tts_segments(
     output_dir = project_root / "output/audio/tts"
     output_dir.mkdir(parents=True, exist_ok=True)
     results, fallbacks = [], []
-    cloning_available = True
     for segment in gemini.get("segments", []):
         speaker = segment["speaker"]
         voice = config.voice_mapping.get(speaker)
@@ -988,19 +1008,30 @@ def generate_tts_segments(
             "backend": config.tts_backend, "model": DEFAULT_VOICE_MODEL,
         })
         destination = output_dir / f"{int(segment['id']):05d}_{key[:16]}.wav"
-        used_fallback = False
+        engine_meta = destination.with_suffix(".engine.json")
+        cached_engine = read_json(engine_meta, {})
+        if destination.exists() and not cached_engine:
+            # Old cache did not distinguish a clone from an Edge fallback.
+            destination.unlink()
+        used_fallback = bool(cached_engine.get("engine") == "edge-tts")
+        clone_error = str(cached_engine.get("clone_error", ""))
         if not destination.exists():
             try:
-                if not cloning_available:
-                    raise RuntimeError("Voice cloning đã lỗi trước đó trong cùng lượt chạy.")
                 backend.synthesize(
                     segment["vi"], references[voice], reference_texts[voice], destination,
                 )
-            except Exception:
-                cloning_available = False
+                used_fallback = False
+                clone_error = ""
+            except Exception as error:
                 edge_tts_fallback(segment["vi"], voice, destination)
                 used_fallback = True
-                fallbacks.append(str(segment["id"]))
+                clone_error = f"{type(error).__name__}: {error}"
+            atomic_write_json(engine_meta, {
+                "engine": "edge-tts" if used_fallback else "gwen-tts-clone",
+                "clone_error": clone_error,
+            })
+        if used_fallback:
+            fallbacks.append(str(segment["id"]))
 
         slot = max(0.1, float(segment["end"]) - float(segment["start"]))
         audio = AudioSegment.from_file(destination)
@@ -1016,8 +1047,14 @@ def generate_tts_segments(
                 except Exception:
                     run_command(["ffmpeg", "-y", "-i", str(destination), "-af", f"atempo={speed:.5f}", str(adjusted)])
             final_path = adjusted
-        results.append({**segment, "voice": voice, "audio": str(final_path), "speed": speed, "fallback": used_fallback})
-    atomic_write_json(project_root / "output/metadata" / manifest_name, {"segments": results, "fallback_ids": fallbacks})
+        results.append({
+            **segment, "voice": voice, "audio": str(final_path), "speed": speed,
+            "fallback": used_fallback, "engine": "edge-tts" if used_fallback else "gwen-tts-clone",
+            "clone_error": clone_error,
+        })
+    atomic_write_json(project_root / "output/metadata" / manifest_name, {
+        "segments": results, "fallback_ids": fallbacks,
+    })
     return results, fallbacks
 
 
@@ -1037,8 +1074,11 @@ def prepare_voice_references(
         elif not drive.download_relative(drive.folder_ids["voice"], filename, raw):
             raise FileNotFoundError(f"Không tìm thấy {filename} trong thư mục Drive Voice.")
         raw_hash = file_sha256(raw)
-        normalized = cache_root / "normalized" / f"{voice}_{raw_hash[:16]}.wav"
-        remote_relative = f"normalized/{voice}_{raw_hash[:16]}.wav"
+        normalized = (
+            cache_root / "normalized" /
+            f"{voice}_{VOICE_REFERENCE_VERSION}_{raw_hash[:16]}.wav"
+        )
+        remote_relative = f"normalized/{normalized.name}"
         if not normalized.exists() and not drive.download_relative(
             drive.folder_ids["voice"], remote_relative, normalized
         ):
@@ -1212,18 +1252,33 @@ def _ass_escape(text: str) -> str:
     return str(text).replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}").replace("\n", r"\N")
 
 
-def _wrap_subtitle(text: str, max_chars: int) -> str:
-    words, lines, current = str(text).split(), [], []
-    for word in words:
-        candidate = " ".join(current + [word])
-        if current and len(candidate) > max_chars:
+def _wrap_subtitle(text: str, max_chars: int, max_lines: int = 2) -> str:
+    """Wrap without ever dropping dialogue; widen lines when needed to stay compact."""
+    words = str(text).split()
+
+    def wrap_at(limit: int) -> list[str]:
+        lines: list[str] = []
+        current: list[str] = []
+        for word in words:
+            candidate = " ".join(current + [word])
+            if current and len(candidate) > limit:
+                lines.append(" ".join(current))
+                current = [word]
+            else:
+                current.append(word)
+        if current:
             lines.append(" ".join(current))
-            current = [word]
-        else:
-            current.append(word)
-    if current:
-        lines.append(" ".join(current))
-    return r"\N".join(lines[:3])
+        return lines
+
+    limit = max(1, int(max_chars))
+    lines = wrap_at(limit)
+    if len(lines) > max_lines:
+        limit = max(limit, math.ceil(len(" ".join(words)) / max_lines))
+        lines = wrap_at(limit)
+        while len(lines) > max_lines:
+            limit += 1
+            lines = wrap_at(limit)
+    return r"\N".join(lines)
 
 
 def write_ass(
@@ -1231,7 +1286,7 @@ def write_ass(
     *, offset: float = 0.0, clip_duration: float | None = None,
 ) -> Path:
     rect = (config.subtitle_region or Rect(0, int(config.height * .72), config.width, int(config.height * .25))).clamped(config.width, config.height)
-    font_size = max(22, min(72, int(rect.height * 0.24)))
+    font_size = max(22, min(72, int(rect.height * 0.34)))
     max_chars = max(12, int(rect.width / max(font_size * .56, 1)))
     center_x, bottom_y = rect.x + rect.width // 2, rect.y + rect.height - max(8, font_size // 4)
     header = f"""[Script Info]
@@ -1243,7 +1298,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Vietnamese,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00101010,&H00000000,-1,0,0,0,100,100,0,0,1,3,1,2,0,0,0,1
+Style: Vietnamese,Noto Sans,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,0,2,0,0,0,1
 
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
@@ -1256,7 +1311,14 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
             continue
         start, end = max(start, offset) - offset, min(end, clip_end) - offset
         text = _wrap_subtitle(_ass_escape(segment.get("vi", segment.get("text", ""))), max_chars)
-        tags = f"{{\\an2\\pos({center_x},{bottom_y})\\clip({rect.x},{rect.y},{rect.x + rect.width},{rect.y + rect.height})\\q2}}"
+        longest_line = max((len(line) for line in text.split(r"\N")), default=1)
+        event_font_size = max(18, min(font_size, int(rect.width / max(longest_line * .58, 1))))
+        border = max(2, min(4, event_font_size // 10))
+        tags = (
+            f"{{\\an2\\pos({center_x},{bottom_y})"
+            f"\\clip({rect.x},{rect.y},{rect.x + rect.width},{rect.y + rect.height})"
+            f"\\fs{event_font_size}\\bord{border}\\shad0\\q2}}"
+        )
         speaker = _ass_escape(segment.get("speaker", ""))
         events.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},Vietnamese,{speaker},0,0,0,,{tags}{text}")
     destination = Path(destination)
@@ -1689,7 +1751,17 @@ class ColabController:
                 temporary.unlink(missing_ok=True)
         progress(1.0, desc="Hoàn tất")
         session["config"] = config.as_dict()
-        fallback_note = f"; fallback Edge TTS: {len(fallbacks)} segment" if fallbacks else ""
+        if fallbacks:
+            first_error = next(
+                (str(item.get("clone_error", "")) for item in tts_segments if item.get("fallback")),
+                "không rõ lỗi",
+            )
+            fallback_note = (
+                f"\n\n⚠️ **KHÔNG PHẢI GIỌNG CLONE:** {len(fallbacks)} câu đang dùng Edge TTS. "
+                f"Lỗi đầu tiên: `{first_error[:500]}`"
+            )
+        else:
+            fallback_note = "\n\n✓ TTS engine: Gwen-TTS voice clone từ giọng mẫu."
         return session, output, fallback_note
 
 
@@ -1797,7 +1869,8 @@ def build_app(drive: DriveStore | None = None, repo_root: str | Path | None = No
         gr.Markdown(
             "**Thủ công:** trên một khung hình, tạo nhiều box nhãn `Blur` và đúng một box "
             "nhãn `Subtitle`. Phím `C`: vẽ, `D`: kéo, `E`: đổi nhãn, `Delete`: xóa. "
-            "**Tự động:** box Subtitle được tìm sẵn và cũng là vùng blur."
+            "**Tự động:** vùng phụ đề cũ được blur sẵn; mọi box Blur bạn vẽ thêm đều được dùng. "
+            "Box Subtitle màu xanh chỉ quyết định vị trí chữ Việt."
         )
         editor = image_annotator(
             label="Một khung hình cho Blur + Subtitle",
@@ -1811,9 +1884,20 @@ def build_app(drive: DriveStore | None = None, repo_root: str | Path | None = No
             datatype=["str", "number", "str"], interactive=True,
             label="Có thể sửa cột Voice trước khi tạo preview",
         )
+        with gr.Accordion("Kiểm tra giọng mẫu và transcript clone", open=False):
+            gr.Markdown(
+                "Gwen-TTS cần transcript khớp chính xác audio mẫu. Hệ thống tự chép; "
+                "nếu nghe thấy khác, hãy sửa transcript trước khi tạo preview."
+            )
+            with gr.Row():
+                reference_vanson = gr.Audio(label="Giọng mẫu VanSon", interactive=False)
+                reference_linh = gr.Audio(label="Giọng mẫu Linh", interactive=False)
+            reference_text_vanson = gr.Textbox(label="Transcript chính xác của VanSon")
+            reference_text_linh = gr.Textbox(label="Transcript chính xác của Linh")
         preview_button = gr.Button("2. Tạo Preview 15 giây", variant="primary", interactive=False)
         preview_video = gr.Video(label="Preview 15 giây")
         tts_sample = gr.Audio(label="Nghe riêng câu TTS đầu tiên", interactive=False)
+        tts_engine_status = gr.Markdown()
         final_button = gr.Button("3. Render All", variant="primary", interactive=False)
         final_video = gr.Video(label="Play Final Video")
         status = gr.Markdown()
@@ -1879,32 +1963,51 @@ def build_app(drive: DriveStore | None = None, repo_root: str | Path | None = No
             )
             return (
                 current, {"image": current["frame"], "boxes": boxes}, table,
+                current["references"]["VanSon"], current["references"]["Linh"],
+                current["reference_texts"]["VanSon"], current["reference_texts"]["Linh"],
                 note, run_log, gr.update(interactive=True), gr.update(interactive=False),
                 f"Cookie: {cookie_note}", "",
             )
 
         analyze_button.click(
             analyze_cb, [douyin_url, cookie_file, mode],
-            [session, editor, speaker_table, status, logs, preview_button, final_button, cookie_status, actions],
+            [
+                session, editor, speaker_table, reference_vanson, reference_linh,
+                reference_text_vanson, reference_text_linh, status, logs,
+                preview_button, final_button, cookie_status, actions,
+            ],
         )
 
-        def preview_cb(current, selected_mode, annotation, table, progress=gr.Progress()):
+        def preview_cb(
+            current, selected_mode, annotation, table, vanson_text, linh_text,
+            progress=gr.Progress(),
+        ):
             if not current or not current.get("speakers"):
                 raise gr.Error("Hãy tải và phân tích video trước.")
             probe = current["probe"]
             try:
                 mapping = voice_mapping_from_table(table, current["speakers"])
-                if selected_mode == "Thủ công":
-                    blurs, subtitle = labeled_regions_from_annotation(
-                        annotation, probe["width"], probe["height"],
-                    )
-                    if not blurs:
-                        raise ValueError("Chế độ Thủ công cần ít nhất một vùng Blur.")
-                else:
-                    boxes = boxes_from_annotation(annotation, probe["width"], probe["height"])
-                    subtitle = boxes[0] if boxes else Rect(**current["auto_region"])
-                    blurs = [subtitle]
+                auto_region = current.get("auto_region")
+                blurs, subtitle = regions_for_render(
+                    annotation, probe["width"], probe["height"], selected_mode,
+                    Rect(**auto_region) if selected_mode == "Tự động" and auto_region else None,
+                )
+                reference_texts = {
+                    "VanSon": str(vanson_text or "").strip(),
+                    "Linh": str(linh_text or "").strip(),
+                }
+                if not all(reference_texts.values()):
+                    raise ValueError("Transcript của VanSon và Linh không được để trống.")
+                current["reference_texts"] = reference_texts
                 config = config_from_regions(current, blurs, subtitle, mapping)
+                config.voice_hashes = {
+                    voice: stable_hash({
+                        "audio": current["voice_hashes"][voice],
+                        "reference_text": reference_texts[voice],
+                        "reference_version": VOICE_REFERENCE_VERSION,
+                    })
+                    for voice in VOICE_FILES
+                }
                 current["render_config"] = config.as_dict()
                 current, output, fallback_note = controller.render(
                     current, config, preview=True, progress=progress,
@@ -1916,16 +2019,35 @@ def build_app(drive: DriveStore | None = None, repo_root: str | Path | None = No
             first_audio = next(
                 (item.get("audio") for item in manifest.get("segments", []) if item.get("audio")), None,
             )
+            fallback_segments = [item for item in manifest.get("segments", []) if item.get("fallback")]
+            if fallback_segments:
+                first_error = str(fallback_segments[0].get("clone_error", "không rõ lỗi"))
+                engine_note = (
+                    f"❌ **Voice clone thất bại:** {len(fallback_segments)} câu đang là Edge TTS, "
+                    f"không phải giọng mẫu. `{first_error[:500]}`"
+                )
+            else:
+                engine_note = "✅ **Voice engine: Gwen-TTS clone từ VanSon/Linh.**"
             run_log = "\n".join(f"{key}: {value}" for key, value in current["run_status"].items())
             note = (
                 "✓ Preview hoàn tất. Hãy nghe cả video và câu TTS riêng. "
                 f"Nếu ổn, bấm **Render All**.{fallback_note}"
             )
-            return current, str(output), first_audio, note, run_log, gr.update(interactive=True), ""
+            return (
+                current, str(output), first_audio, engine_note, note, run_log,
+                gr.update(interactive=True), "",
+            )
 
         preview_button.click(
-            preview_cb, [session, mode, editor, speaker_table],
-            [session, preview_video, tts_sample, status, logs, final_button, actions],
+            preview_cb,
+            [
+                session, mode, editor, speaker_table,
+                reference_text_vanson, reference_text_linh,
+            ],
+            [
+                session, preview_video, tts_sample, tts_engine_status,
+                status, logs, final_button, actions,
+            ],
         )
 
         def final_cb(current, progress=gr.Progress()):
@@ -1957,14 +2079,16 @@ def build_app(drive: DriveStore | None = None, repo_root: str | Path | None = No
 
         def reset_cb():
             return (
-                {}, "", None, [], None, None, None, "", "",
+                {}, "", None, [], None, None, "", "", None, None, None, "", "", "",
                 gr.update(interactive=False), gr.update(interactive=False), "",
             )
         another.click(
             reset_cb,
             outputs=[
-                session, douyin_url, editor, speaker_table, preview_video, tts_sample,
-                final_video, status, logs, preview_button, final_button, actions,
+                session, douyin_url, editor, speaker_table,
+                reference_vanson, reference_linh, reference_text_vanson, reference_text_linh,
+                preview_video, tts_sample, final_video, tts_engine_status, status, logs,
+                preview_button, final_button, actions,
             ],
         )
 
